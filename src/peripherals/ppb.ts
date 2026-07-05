@@ -1,6 +1,6 @@
 import { MAX_HARDWARE_IRQ } from '../irq.js';
 import { RP2040 } from '../rp2040.js';
-import { Timer32, Timer32PeriodicAlarm, TimerMode } from '../utils/timer32.js';
+import { Timer32, TimerMode } from '../utils/timer32.js';
 import { BasePeripheral, Peripheral } from './peripheral.js';
 
 export const CPUID = 0xd00;
@@ -51,23 +51,45 @@ export class RPPPB extends BasePeripheral implements Peripheral {
   systickCountFlag = false;
   systickClkSource = false;
   systickIntEnable = false;
+  systickEnabled = false;
+  systickHaltedOnZeroReload = false;
   systickReload = 0;
   readonly systickTimer = new Timer32(this.rp2040.clock, this.rp2040.clkSys);
-  readonly systickAlarm = new Timer32PeriodicAlarm(this.systickTimer, () => {
+  readonly systickAlarm = this.rp2040.clock.createAlarm(() => {
+    if (!this.systickEnabled) {
+      return;
+    }
+    this.systickTimer.enable = false;
+    this.systickTimer.set(0);
     this.systickCountFlag = true;
     if (this.systickIntEnable) {
       this.rp2040.core.pendingSystick = true;
       this.rp2040.core.interruptsUpdated = true;
     }
+    this.scheduleSystickReload();
+  });
+  readonly systickReloadAlarm = this.rp2040.clock.createAlarm(() => {
+    if (!this.systickEnabled) {
+      return;
+    }
     this.systickTimer.set(this.systickReload);
+    if (this.systickReload === 0) {
+      // Per ARMv6-M: a RELOAD of 0 loads the counter with 0 and halts it;
+      // no further COUNTFLAG/exception is generated.
+      this.systickTimer.enable = false;
+      this.systickHaltedOnZeroReload = true;
+      return;
+    }
+    this.systickHaltedOnZeroReload = false;
+    this.systickTimer.enable = true;
+    this.scheduleSystickAlarm(this.systickReload);
   });
 
   constructor(rp2040: RP2040, name: string) {
     super(rp2040, name);
     this.systickTimer.top = 0xffffff;
     this.systickTimer.mode = TimerMode.Decrement;
-    this.systickAlarm.target = 0;
-    this.systickAlarm.enable = true;
+    this.systickTimer.enable = false;
     this.reset();
   }
 
@@ -143,7 +165,7 @@ export class RPPPB extends BasePeripheral implements Peripheral {
         const countFlagValue = this.systickCountFlag ? 1 << 16 : 0;
         const clkSourceValue = this.systickClkSource ? 1 << 2 : 0;
         const tickIntValue = this.systickIntEnable ? 1 << 1 : 0;
-        const enableFlagValue = this.systickTimer.enable ? 1 << 0 : 0;
+        const enableFlagValue = this.systickEnabled ? 1 << 0 : 0;
         this.systickCountFlag = false;
         return countFlagValue | clkSourceValue | tickIntValue | enableFlagValue;
       }
@@ -237,17 +259,67 @@ export class RPPPB extends BasePeripheral implements Peripheral {
       case SYST_CSR:
         this.systickClkSource = value & (1 << 2) ? true : false;
         this.systickIntEnable = value & (1 << 1) ? true : false;
-        this.systickTimer.enable = value & (1 << 0) ? true : false;
+        this.setSystickEnabled(value & (1 << 0) ? true : false);
         return;
       case SYST_CVR:
-        this.systickTimer.set(0);
+        this.clearSystickCurrentValue();
         return;
       case SYST_RVR:
-        this.systickReload = value;
+        this.systickReload = value & 0x00ffffff;
+        this.resumeHaltedSystick();
         return;
 
       default:
         super.writeUint32(offset, value);
     }
+  }
+
+  private clearSystickCurrentValue() {
+    this.systickCountFlag = false;
+    this.systickAlarm.cancel();
+    this.systickReloadAlarm.cancel();
+    this.systickHaltedOnZeroReload = false;
+    this.systickTimer.enable = false;
+    this.systickTimer.set(0);
+    if (this.systickEnabled) {
+      this.scheduleSystickReload();
+    }
+  }
+
+  private setSystickEnabled(enabled: boolean) {
+    if (enabled === this.systickEnabled) {
+      this.resumeHaltedSystick();
+      return;
+    }
+    this.systickEnabled = enabled;
+    this.systickAlarm.cancel();
+    this.systickReloadAlarm.cancel();
+    this.systickHaltedOnZeroReload = false;
+    if (!enabled) {
+      this.systickTimer.enable = false;
+      return;
+    }
+    const counter = this.systickTimer.counter;
+    if (counter === 0) {
+      this.scheduleSystickReload();
+    } else {
+      this.systickTimer.enable = true;
+      this.scheduleSystickAlarm(counter);
+    }
+  }
+
+  private resumeHaltedSystick() {
+    if (this.systickEnabled && this.systickHaltedOnZeroReload && this.systickReload !== 0) {
+      this.scheduleSystickReload();
+    }
+  }
+
+  private scheduleSystickReload() {
+    this.systickHaltedOnZeroReload = false;
+    this.systickReloadAlarm.schedule(this.systickTimer.toNanos(1));
+  }
+
+  private scheduleSystickAlarm(cycles: number) {
+    this.systickAlarm.schedule(this.systickTimer.toNanos(cycles));
   }
 }
